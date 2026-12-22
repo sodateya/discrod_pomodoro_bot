@@ -32,6 +32,7 @@ ERROR_CHANNEL_ID = int(_error_channel_id_str) if _error_channel_id_str.isdigit()
 GUILD_TIMER = {}  # サーバーごとのループタイマー管理
 GUILD_PAUSED = {}  # サーバーごとの一時停止状態管理
 GUILD_REMAINING = {}  # サーバーごとの残り時間管理
+GUILD_STARTING = set()  # 開始処理中のサーバー（開始ボタン連打によるタイマー二重起動の防止）
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -96,7 +97,7 @@ class PomodoroView(ui.View):
 
     @discord.ui.button(label="開始", style=discord.ButtonStyle.green, emoji="▶️", custom_id="start_pomodoro")
     async def start_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.guild_id in GUILD_TIMER:
+        if interaction.guild_id in GUILD_TIMER or interaction.guild_id in GUILD_STARTING:
             await interaction.response.send_message('⚠️ すでにポモドーロ中です。終了ボタンで止めてから再度試してください。', ephemeral=True)
             return
 
@@ -110,8 +111,14 @@ class PomodoroView(ui.View):
             await interaction.response.send_message('❌ ボットにチャンネル管理の権限がありません。サーバー設定で権限を付与してください。', ephemeral=True)
             return
 
-        channel = interaction.user.voice.channel
+        # ここまで await なしで到達するので、連打されても2回目は上のチェックで弾かれる
+        GUILD_STARTING.add(interaction.guild_id)
+        try:
+            await self._start(interaction, button, interaction.user.voice.channel)
+        finally:
+            GUILD_STARTING.discard(interaction.guild_id)
 
+    async def _start(self, interaction: discord.Interaction, button: discord.ui.Button, channel):
         # インタラクションは3秒以内に応答必須。届いた時点で期限切れ(10062)の場合は defer せず続行
         can_use_followup = True
         try:
@@ -123,10 +130,18 @@ class PomodoroView(ui.View):
                 raise
 
         # すでにVCに接続している場合は切断
-        if interaction.guild.voice_client:
-            await interaction.guild.voice_client.disconnect()
-
-        vc = await channel.connect()
+        try:
+            if interaction.guild.voice_client:
+                await interaction.guild.voice_client.disconnect(force=True)
+            await channel.connect()
+        except Exception as e:
+            await notify_error("VC接続（開始時）", e)
+            try:
+                if can_use_followup:
+                    await interaction.followup.send('❌ VCに接続できませんでした。少し待ってからもう一度試してください。', ephemeral=True)
+            except discord.HTTPException:
+                pass
+            return
         try:
             if can_use_followup:
                 await interaction.followup.send('🔁 ポモドーロタイマー開始!25分作業 / 5分休憩を繰り返します', ephemeral=True)
@@ -158,6 +173,20 @@ class PomodoroView(ui.View):
         channel_rename_error_told = [False]
         text_channel = interaction.channel
 
+        # 音声の失敗は、連続している間は最初の1回だけ通知する（25分/5分ごとの通知連発を防止）
+        voice_failing = [False]
+
+        async def play_sound(filename: str):
+            try:
+                await play_mp3(interaction.guild, channel_id, filename)
+                voice_failing[0] = False
+            except Exception as e:
+                if voice_failing[0]:
+                    print(f"音声再生 {filename}（継続中）: {type(e).__name__}: {e}", file=sys.stderr)
+                else:
+                    voice_failing[0] = True
+                    await notify_error(f"音声再生 {filename}", e)
+
         async def loop_task():
             try:
                 while True:
@@ -175,11 +204,7 @@ class PomodoroView(ui.View):
                             except Exception:
                                 pass
                     
-                    try:
-                        await play_mp3(vc, 'start.mp3')
-                    except Exception as e:
-                        await notify_error("音声再生 start.mp3", e)
-                        # エラーが発生しても続行
+                    await play_sound('start.mp3')  # 失敗してもタイマーは続行
                     
                     GUILD_REMAINING[interaction.guild_id] = 25 * 60
                     while GUILD_REMAINING[interaction.guild_id] > 0:
@@ -190,11 +215,7 @@ class PomodoroView(ui.View):
                         GUILD_REMAINING[interaction.guild_id] -= 1
                     
                     # 休憩中も VC 名は (ポモ中) のまま（休憩ごとに PATCH すると Discord のチャンネル更新レート制限 429 に当たりやすい）
-                    try:
-                        await play_mp3(vc, 'break.mp3')
-                    except Exception as e:
-                        await notify_error("音声再生 break.mp3", e)
-                        # エラーが発生しても続行
+                    await play_sound('break.mp3')  # 失敗してもタイマーは続行
                     
                     GUILD_REMAINING[interaction.guild_id] = 5 * 60
                     while GUILD_REMAINING[interaction.guild_id] > 0:
@@ -204,7 +225,12 @@ class PomodoroView(ui.View):
                         await asyncio.sleep(1)
                         GUILD_REMAINING[interaction.guild_id] -= 1
             except asyncio.CancelledError:
-                await vc.disconnect()
+                current_vc = interaction.guild.voice_client
+                if current_vc:
+                    try:
+                        await current_vc.disconnect(force=True)
+                    except Exception as e:
+                        await notify_error("VC切断（停止時）", e)
                 try:
                     await restore_vc_channel_name_by_id(
                         interaction.guild, channel_id, original_channel_name
@@ -350,17 +376,39 @@ async def pomodoro(interaction: discord.Interaction):
         ephemeral=True
     )
 
-async def play_mp3(vc: discord.VoiceClient, filename: str):
-    # 接続完了直後のわずかな遅延で is_connected が False のときがあるため短時間待つ
-    for _ in range(100):
-        if vc.is_connected():
-            break
-        await asyncio.sleep(0.1)
-    if not vc.is_connected():
-        raise discord.ClientException("Not connected to voice.")
+async def ensure_voice(guild: discord.Guild, channel_id: int):
+    """使える VoiceClient を返す。切れていれば繋ぎ直す。VCに誰もいなければ None。"""
+    vc = guild.voice_client
+    if vc is not None:
+        # discord.py の自動再接続の途中かもしれないので、最大10秒待つ
+        for _ in range(100):
+            if vc.is_connected():
+                return vc
+            await asyncio.sleep(0.1)
+        try:
+            await vc.disconnect(force=True)  # 復帰しない接続を破棄
+        except Exception as e:
+            print(f"古いVC接続の破棄に失敗: {type(e).__name__}: {e}", file=sys.stderr)
 
-    source = discord.FFmpegPCMAudio(source=os.path.join('sounds', filename))
-    vc.play(source)
+    channel = guild.get_channel(channel_id)
+    if channel is None:
+        raise discord.ClientException("再接続先のVCが見つかりません。")
+    if not any(not m.bot for m in channel.members):
+        return None  # 誰もいないVCには戻らない
+
+    print(f"VCが切断されていたため再接続します: {channel_id}", file=sys.stderr)
+    return await channel.connect(timeout=20, reconnect=True)
+
+
+async def play_mp3(guild: discord.Guild, channel_id: int, filename: str):
+    # 開始時の接続を使い回さず、再生のたびに現在の接続を確認する
+    vc = await ensure_voice(guild, channel_id)
+    if vc is None:
+        return
+
+    if vc.is_playing():
+        vc.stop()
+    vc.play(discord.FFmpegPCMAudio(source=os.path.join('sounds', filename)))
     while vc.is_playing():
         await asyncio.sleep(1)
 
